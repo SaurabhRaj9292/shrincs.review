@@ -1,0 +1,3 @@
+[0;31m[0;31m  ***   too few arguments: ...[0;35mt(q," ",b," ",ellcard(E))[0;35m));
+[0;31m[0;31m  ***                                                  ^---[0m
+... skipping file 'val.gp'
