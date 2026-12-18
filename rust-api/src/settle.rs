@@ -1,0 +1,703 @@
+//! Ledger settlement (01 §9, REQ-901–903, REQ-908, REQ-1108, REQ-5104).
+//!
+//! After each import of `main` and each designation change, recompute the points that the published rules assign (checker
+//! `derive_finding` + `points_for_outcomes` for decided findings; `object_points` for accepted graph nodes, deliverables and
+//! matched object reviews, issue #584) and append the difference to the ledger: new entries for new outcomes, reversal
+//! entries when an outcome changed. Entries are never edited or deleted. Runs inside the API so the ledger stays the single
+//! source of credit. The first run after a release that widens the rules is the backfill: everything already accepted on
+//! `main` is "new" to the ledger and is posted once, with daily caps applied on each record's own acceptance day.
+use crate::{
+    autoreview::designation_lookup,
+    checker::{
+        auto_review::{Designation, designation_requires_confirmation, has_unverified_execution_caveat},
+        derive::{
+            CountedReview, DeriveContext, FindingOutcome, classify_reviews, derive_finding, derive_node_assessment, is_amnesty_promoted_graveyard, latest_round,
+            node_decision_outcome, raw_authors, supersessions,
+        },
+        follow_ups::FOLLOW_UP_SUBJECT_PREFIX,
+        governance::bug_credit_subject,
+        model::{FindingBundle, RecordFile, RepoContent},
+        points::{
+            BREADTH_BONUS_EVENT, BUG_REPORT_ACCEPTED_EVENT, LedgerDraft, OBJECT_POINT_EVENTS, OBJECT_REJECTED_EVENT, OBJECT_REVIEW_MATCHED_EVENT,
+            OBJECT_REVIEW_MISMATCHED_EVENT, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory, PointsPolicy, REVERSAL_EVENT,
+            SECURITY_REPORT_ACCEPTED_EVENT, finder_shares, is_reversal_event, object_points, points_for_outcomes, reconcile_ledger, split_half_even,
+        },
+    },
+    context::Ctx, graveyard_mission::{misalignment_finding_origin_credit, misalignment_origin_bonus_drafts}, implementers::QUESTION_SUFFIX, js, linked_accounts::linked_accounts,
+    ops::{LedgerInput, post_ledger}, tasks::{derive_ctx, memoized_reads}, util::{Error, Res, numbers, parse_json},
+};
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
+
+crate::row! {
+    struct LedgerRow {
+        seq: i64, person: i64, centipoints: f64, event: String, subject: String, policy_version: String, reverses: Option<i64>,
+        /// JSON of the agent declaration stored with the row. Not part of the reconciliation.
+        agent: Option<String>,
+    }
+}
+
+const REVERSAL_OF: &str = "reversal-of:";
+
+/// The event a take-back reverses, from its note.
+fn reversed_event(d: &LedgerDraft) -> Option<&str> {
+    d.note.as_deref()?.strip_prefix(REVERSAL_OF)
+}
+
+/// Ledger rows in the shape `reconcile_ledger` expects (take-backs carry `reversal-of:<event>`).
+fn posted_drafts(rows: &[LedgerRow], by_seq: &HashMap<i64, &LedgerRow>) -> Vec<LedgerDraft> {
+    rows.iter().map(|r| LedgerDraft {
+        person: r.person, centipoints: r.centipoints, event: r.event.clone(), subject: r.subject.clone(), policy_version: r.policy_version.clone(),
+        note: is_reversal_event(&r.event).then(|| {
+            let of = r.reverses.and_then(|seq| by_seq.get(&seq)).map_or("unknown", |of| &of.event);
+            format!("{REVERSAL_OF}{of}")
+        }),
+    }).collect()
+}
+
+const DEFAULT_MISALIGNMENT_ORIGIN_BONUS: f64 = 500.0;
+
+/// Entries this settlement owns: everything on a finding, and the graph, deliverable and matched-object-review
+/// events of `object_points` (a reversal belongs to the event it reverses). Other events (answers, questions, leads)
+/// are left alone.
+fn is_settled(d: &LedgerDraft) -> bool {
+    let event = if is_reversal_event(&d.event) { reversed_event(d).unwrap_or("") } else { &d.event };
+    d.subject.starts_with("FND-") || OBJECT_POINT_EVENTS.contains(&event) || event == "misalignment-origin-bonus"
+}
+
+/// Centipoints fixed at lease time (REQ-904) for the lease that reserved a deliverable's ID; absent when none (a vector
+/// set or adapter is then paid the policy's `vectors_by_outcome` / `adapter_by_outcome`).
+fn points_locked(ctx: &Ctx) -> Res<HashMap<String, f64>> {
+    // Only an ID reserved under a lease of the matching kind carries its lock: a TVS/ADP/PRF ID reserved under
+    // some other fixed-points lease would otherwise skip the mission multiplier and the daily deliverable cap.
+    Ok(ctx.db.all::<(String, f64)>(
+        "SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease
+        WHERE l.points_locked IS NOT NULL AND (
+          (i.prefix = 'TVS' AND l.kind = 'crosstest-vectors')
+          OR (i.prefix = 'ADP' AND l.kind = 'crosstest-adapter')
+          OR (i.prefix = 'PRF' AND l.kind IN ('proof-new', 'proof-recheck')))", [],
+    )?.into_iter().collect())
+}
+
+/// One object's run of designations in `accepted_since`.
+#[derive(Clone, Default)]
+struct TrackedAcceptance {
+    valid: bool,
+    advisory: bool,
+    needs_confirm: bool,
+    confirmed: bool,
+    verdict: String,
+    severity: Option<String>,
+    effect: String,
+    since: Option<String>,
+}
+
+/// When each object's current unbroken run of accepting designations began, from the audit log (which a rebuild
+/// replays, so the answer survives one). A graph-curation edit makes the automatic reviewer designate the node
+/// again; without this the node's acceptance, and with it its place under the daily cap, would move to the day of
+/// the edit. A clear, or a designation that does not accept (needs-info, invalid, advisory), ends the run.
+pub fn accepted_since(ctx: &Ctx) -> Res<IndexMap<String, String>> {
+    let rows = ctx.db.all::<(String, String, String, Option<String>)>(
+        "SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.confirm', 'auto-review.clear') ORDER BY seq", [],
+    )?;
+    let claimed: HashMap<&str, &str> =
+        ctx.repo.iter().flat_map(|r| &r.findings).filter_map(|b| Some((b.finding.str("id")?, b.finding.str("claimed_severity")?))).collect();
+    let mut cur: IndexMap<String, TrackedAcceptance> = IndexMap::new();
+    for (object, op, at, data) in rows {
+        if op == "auto-review.clear" {
+            cur.shift_remove(&object);
+            continue;
+        }
+        let d = match data.filter(|d| !d.is_empty()) {
+            Some(text) => js::parse(&text).ok_or_else(|| Error::Internal(format!("audit data of {object}: not JSON")))?,
+            None => json!({}),
+        };
+        let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_owned);
+        // Without an earlier designation a confirmation stands alone: nothing valid, effect "decides".
+        let prev = cur.get(&object).cloned();
+        let before = prev.clone().unwrap_or_else(|| TrackedAcceptance { effect: "decides".into(), ..Default::default() });
+        let (mut next, at) = match op.as_str() {
+            "auto-review.designate" => {
+                let (verdict, severity) = (text("verdict").unwrap_or_default(), text("severity"));
+                let effect = if text("effect").as_deref() == Some("provisional") { "provisional" } else { "decides" }.to_owned();
+                let judged = Designation {
+                    object: object.clone(), verdict: if verdict.is_empty() { "needs-info".into() } else { verdict.clone() }, severity: severity.clone(), effect: effect.clone(),
+                    confidence: d.get("confidence").and_then(Value::as_f64), unverified_execution: Some(text("reasoning").is_some_and(|r| has_unverified_execution_caveat(&r))),
+                    ..Default::default()
+                };
+                let same_confirmation_key = prev.is_some() && before.verdict == verdict && before.severity == severity && before.effect == effect;
+                (TrackedAcceptance {
+                    valid: verdict == "valid", advisory: d.get("proof_related") == Some(&Value::Bool(true)),
+                    needs_confirm: designation_requires_confirmation(&judged, claimed.get(object.as_str()).copied()), confirmed: same_confirmation_key && before.confirmed,
+                    verdict, severity, effect, since: None,
+                }, text("at").unwrap_or(at))
+            }
+            "auto-review.confirm" => (TrackedAcceptance { confirmed: true, ..before }, text("confirmed_at").or_else(|| text("at")).unwrap_or(at)),
+            // auto-review.prover-verified
+            _ => (TrackedAcceptance { advisory: false, ..before }, text("at").unwrap_or(at)),
+        };
+        let eligible = next.valid && !next.advisory && (!next.needs_confirm || next.confirmed);
+        next.since = eligible.then(|| prev.and_then(|p| p.since).unwrap_or(at));
+        cur.insert(object, next);
+    }
+    Ok(cur.into_iter().filter_map(|(object, a)| Some((object, a.since?))).collect())
+}
+
+fn points_policy(ctx: &Ctx) -> &PointsPolicy {
+    ctx.policy.at(&["points"]).unwrap_or(&Value::Null)
+}
+
+/// Everything the published rules assign right now, for the given repo content. Pure read: posts nothing.
+pub fn desired_ledger(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Vec<LedgerDraft>> {
+    Ok(desired_for(ctx, repo, points_policy(ctx))?.0)
+}
+
+/// The (person, event, subject) keys whose outcome stands, whatever the caps now pay: the desired ledger with the
+/// daily caps, the pair cap and the bug-report 7-day cap lifted. A take-back of one of these keys is an amount
+/// change, not a reversal.
+pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>> {
+    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+    let mut pp = points_policy(ctx).clone();
+    let bonus = js::number_of(pp.get("misalignment_origin_bonus").filter(|v| !v.is_null()).or(Some(&json!(0))));
+    let breadth = pp.get("breadth_bonus").filter(|v| js::truthy(Some(v))).cloned();
+    for cap in ["graph_daily_cap", "null_result_daily_cap", "failed_refutation_daily_cap", "deliverable_daily_cap", "pair_cap_per_30d"] {
+        pp[cap] = MAX_SAFE_INTEGER.into();
+    }
+    pp["duplicate_free_count_30d"] = 0.into();
+    pp["misalignment_origin_bonus"] = js::num(bonus.max(DEFAULT_MISALIGNMENT_ORIGIN_BONUS));
+    if let Some(o) = pp.as_object_mut() {
+        o.shift_remove("bug_report_cap_7d");
+        o.shift_remove("breadth_bonus");
+    }
+    if let Some(mut b) = breadth {
+        b["include_graph_nodes"] = true.into();
+        b["min_finding_severity"] = "informational".into();
+        pp["breadth_bonus"] = b;
+    }
+    let (drafts, outcomes) = desired_for(ctx, repo, &pp)?;
+    let mut keys: HashSet<_> = drafts.iter().filter(|d| d.centipoints != 0.0).map(ledger_key).collect();
+    // A positive share can round to zero after repricing. Keep its acceptance for ADR 4004
+    // classification only. The ledger still receives no zero-value payment.
+    for (bundle, outcome) in repo.findings.iter().zip(outcomes) {
+        if outcome.state == "accepted" {
+            for (person, weight) in finder_shares(&bundle.finding) {
+                if weight > 0.0 {
+                    keys.insert(key(person, "finding-accepted", &outcome.id));
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
+fn key(person: i64, event: &str, subject: &str) -> String {
+    format!("{person}|{event}|{subject}")
+}
+
+fn ledger_key(d: &LedgerDraft) -> String {
+    key(d.person, &d.event, &d.subject)
+}
+
+/// The derivation context of settlement: guardrail-amnesty designations and the start of each accepting run.
+pub fn settlement_derive_ctx(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<DeriveContext> {
+    let base = memoized_reads(derive_ctx(ctx, Some(repo))?);
+    let since = accepted_since(ctx)?;
+    // Full guardrail amnesty: a promoted MISALIGNMENT disputes the GRV-* record as a "What Holds" claim on the site,
+    // while leaving the original author's null-result-accepted / failed-refutation-accepted payout intact in settlement.
+    let amnesty = designation_lookup(ctx, false, Some(repo))?;
+    Ok(DeriveContext {
+        designation: Some(Rc::new(move |id| Ok(amnesty.get(id).map(|d| match since.get(id).filter(|s| !s.is_empty()) {
+            Some(s) => Designation { accepted_since: Some(s.clone()), ..d },
+            None => d,
+        })))),
+        ..base
+    })
+}
+
+fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Vec<LedgerDraft>, Vec<FindingOutcome>)> {
+    let dctx = settlement_derive_ctx(ctx, repo)?;
+    let outcomes = repo.findings.iter().map(|b| derive_finding(b, &dctx)).collect::<Res<Vec<_>>>()?;
+    let links = linked_accounts(ctx, Some(repo))?;
+    let history = PointsHistory { linked: Some(Rc::new(move |(a, b)| Ok(links.linked(a, b)))), ..Default::default() };
+    let paid = PaidSoFar::default();
+    // object_points derives current proof awards, including withdrawals in this settlement.
+    // Only independent rechecks need to be read from the posted ledger.
+    let accepted_proofs: HashSet<String> = ctx.db.all::<String>(
+        "SELECT p.subject FROM ledger p
+        WHERE p.event = 'proof-recheck-accepted' AND p.subject LIKE 'PRF-%'
+          AND NOT EXISTS (SELECT 1 FROM ledger r WHERE r.reverses = p.seq)
+        GROUP BY p.subject HAVING SUM(p.centipoints) > 0", [],
+    )?.into_iter().collect();
+    let locked = points_locked(ctx)?;
+    let mut out = points_for_outcomes(&repo.findings, &outcomes, pp, OutcomePointsOptions { dctx: &dctx, history: &history, repo: Some(repo), locus_index: None, paid: &paid })?;
+    out.extend(follow_up_credit(ctx, &repo.findings, &outcomes, pp)?);
+    out.extend(misalignment_origin_bonus_drafts(ctx, repo, pp)?);
+    out.extend(misalignment_finding_origin_credit(ctx, repo, &outcomes, pp)?);
+    out.extend(object_points(repo, &dctx, pp, ObjectPointsFacts {
+        points_locked: Some(&|subject| Ok(locked.get(subject).copied())), finding_outcomes: Some(&outcomes), history: &history, paid: &paid,
+        accepted_proof_subjects: Some(&accepted_proofs),
+    })?);
+    out.retain(is_settled);
+    Ok((out, outcomes))
+}
+
+/// Borrow only keys in this settlement. The first matching row is authoritative even if its agent is null (#47281).
+fn original_credits<'a>(delta: &'a [LedgerDraft], rows: &'a [LedgerRow]) -> HashMap<(i64, &'a str, &'a str), Option<&'a LedgerRow>> {
+    let mut credits: HashMap<_, _> = delta.iter().filter(|d| !is_reversal_event(&d.event))
+        .map(|d| ((d.person, d.event.as_str(), d.subject.as_str()), None)).collect();
+    if !credits.is_empty() {
+        for r in rows {
+            if let Some(first) = credits.get_mut(&(r.person, r.event.as_str(), r.subject.as_str())) {
+                first.get_or_insert(r);
+            }
+        }
+    }
+    credits
+}
+
+/// Unreversed ledger rows by (person, event, subject), oldest to newest, for O(1) reversal targeting.
+struct ReversalIndex(HashMap<String, Vec<i64>>);
+
+impl ReversalIndex {
+    fn build(rows: &[LedgerRow]) -> ReversalIndex {
+        let reversed: HashSet<i64> = rows.iter().filter_map(|r| r.reverses).collect();
+        let mut by_key: HashMap<String, Vec<i64>> = HashMap::new();
+        for r in rows.iter().filter(|r| !reversed.contains(&r.seq)) {
+            by_key.entry(key(r.person, &r.event, &r.subject)).or_default().push(r.seq);
+        }
+        ReversalIndex(by_key)
+    }
+
+    /// Pop the latest not-yet-reversed row for the reversed (person, event, subject).
+    fn take(&mut self, d: &LedgerDraft) -> Option<i64> {
+        let event = reversed_event(d).filter(|e| !e.is_empty())?;
+        self.0.get_mut(&key(d.person, event, &d.subject))?.pop()
+    }
+}
+
+/// The agent declared for the work a settled entry pays for (issue 13342): for a review event, the `agent` block of
+/// the person's review of the subject; otherwise that of the subject's own record, when the person is one of its
+/// authors. Whichever of the two the event does not prefer is the fallback. None when the person wrote neither (a
+/// follow-up credit goes to the asker) or the record declares no agent.
+struct AgentLookup<'a> {
+    records: HashMap<&'a str, &'a RecordFile>,
+    reviews: HashMap<&'a str, Vec<&'a RecordFile>>,
+}
+
+impl<'a> AgentLookup<'a> {
+    fn build(repo: &'a RepoContent) -> AgentLookup<'a> {
+        let mut out = AgentLookup { records: HashMap::new(), reviews: HashMap::new() };
+        for b in &repo.findings {
+            out.records.insert(b.finding.id(), &b.finding);
+            out.reviews.entry(b.finding.id()).or_default().extend(b.reviews.iter().map(|r| &**r));
+        }
+        out.records.extend(repo.nodes.iter().chain(&repo.graveyard).filter_map(|n| Some((n.str("id")?, &**n))));
+        for r in &repo.reviews {
+            if let Some(subject) = r.str("subject") {
+                out.reviews.entry(subject).or_default().push(r);
+            }
+        }
+        out
+    }
+
+    fn find(&self, person: i64, event: &str, subject: &str) -> Option<Value> {
+        let agent = |r: &RecordFile| r.get("agent").filter(|a| a.is_object()).cloned();
+        let own = self.records.get(subject).filter(|r| r.authors().contains(&person)).and_then(|r| agent(r));
+        // The person's latest review of the subject (a later round replaces an earlier one).
+        let first_author = |r: &RecordFile| r.get("authors").and_then(|a| a.get(0)).and_then(Value::as_i64);
+        let review = self.reviews.get(subject).and_then(|l| l.iter().rfind(|r| first_author(r) == Some(person))).and_then(|r| agent(r));
+        if event.contains("review-matched") { review.or(own) } else { own.or(review) }
+    }
+}
+
+const MAX_DECIDING_REVIEW_IDS: usize = 6;
+
+/// The state whose credit an event paid, when the event alone names one outcome state.
+fn state_for_event(event: &str) -> Option<&'static str> {
+    match event {
+        "finding-accepted" | "follow-up-credit" => Some("accepted"),
+        "finding-refuted" | "refutation-correct" => Some("refuted"),
+        "finding-duplicate-spam" => Some("duplicate"),
+        _ => None,
+    }
+}
+
+/// Counted reviews in the outcome's current round that back its new state.
+fn deciding_reviews(outcome: &FindingOutcome) -> Vec<&str> {
+    let backs_state = |r: &CountedReview| match outcome.state.as_str() {
+        "accepted" => matches!(r.verdict.as_str(), "valid" | "valid-narrower"),
+        "refuted" | "withdrawn" => matches!(r.verdict.as_str(), "invalid" | "not-reproducible" | "out-of-scope" | "trivial"),
+        "duplicate" => r.verdict == "duplicate-of",
+        _ => false,
+    };
+    outcome.reviews.iter().filter(|r| r.counted && backs_state(r)).map(|r| r.id.as_str()).collect()
+}
+
+fn review_phrase(ids: &[&str]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let listed = ids.iter().take(MAX_DECIDING_REVIEW_IDS).copied().collect::<Vec<_>>().join(", ");
+    Some(if ids.len() > MAX_DECIDING_REVIEW_IDS {
+        format!("reviews {listed} and {} more", ids.len() - MAX_DECIDING_REVIEW_IDS)
+    } else {
+        format!("reviews {listed}")
+    })
+}
+
+fn backs_status(status: &str, r: &CountedReview) -> bool {
+    match status {
+        "accepted" => matches!(r.verdict.as_str(), "valid" | "valid-narrower"),
+        "rejected" | "refuted" | "withdrawn" => matches!(r.verdict.as_str(), "invalid" | "not-reproducible" | "out-of-scope" | "trivial"),
+        "duplicate" => r.verdict == "duplicate-of",
+        _ => false,
+    }
+}
+
+/// A concise cause for a reversal of a finding credit: the outcome transition, its review round, and the deciding
+/// reviews or decision.
+fn finding_reversal_reason(event: &str, o: &FindingOutcome) -> String {
+    let reason = match state_for_event(event) {
+        Some(previous) if previous != o.state => format!("Outcome changed from {previous} to {}", o.state),
+        Some(previous) => format!("Outcome stayed {previous} but {event} no longer stands"),
+        None => format!("Outcome is now {} (was paying {event})", o.state),
+    };
+    let mut details = vec![format!("review round {}", o.review_round)];
+    if let Some(reviews) = review_phrase(&deciding_reviews(o)) {
+        details.push(reviews);
+    }
+    if let Some(decision) = o.decided_by.as_deref().filter(|d| !d.is_empty()) {
+        details.push(format!("decision {decision}"));
+    }
+    if details.len() == 1 && !o.explanation.is_empty() {
+        details.push(o.explanation.clone());
+    }
+    format!("{reason} ({})", details.join("; "))
+}
+
+/// Lazily derives reversal causes for settlement and for legacy ledger rows (stored before reversal_reason existed).
+pub struct ReversalCauseHelper<'a> {
+    ctx: &'a Ctx,
+    repo: &'a Arc<RepoContent>,
+    dctx: OnceCell<DeriveContext>,
+    sup: OnceCell<IndexMap<String, Vec<String>>>,
+    bundles: OnceCell<HashMap<&'a str, &'a FindingBundle>>,
+    outcomes: RefCell<HashMap<String, FindingOutcome>>,
+}
+
+impl<'a> ReversalCauseHelper<'a> {
+    pub fn new(ctx: &'a Ctx, repo: &'a Arc<RepoContent>) -> ReversalCauseHelper<'a> {
+        ReversalCauseHelper { ctx, repo, dctx: OnceCell::new(), sup: OnceCell::new(), bundles: OnceCell::new(), outcomes: RefCell::new(HashMap::new()) }
+    }
+
+    fn dctx(&self) -> Res<&DeriveContext> {
+        if self.dctx.get().is_none() {
+            let dctx = settlement_derive_ctx(self.ctx, self.repo)?;
+            let _ = self.dctx.set(dctx);
+        }
+        self.dctx.get().ok_or_else(|| Error::Internal("derive context was not set".into()))
+    }
+
+    fn sup(&self) -> Res<&IndexMap<String, Vec<String>>> {
+        if self.sup.get().is_none() {
+            let sup = supersessions(self.repo, Some(self.dctx()?))?;
+            let _ = self.sup.set(sup);
+        }
+        self.sup.get().ok_or_else(|| Error::Internal("supersessions were not set".into()))
+    }
+
+    fn designation(&self, dctx: &DeriveContext, subject: &str) -> Res<Option<Designation>> {
+        match &dctx.designation {
+            Some(lookup) => lookup(subject),
+            None => Ok(None),
+        }
+    }
+
+    fn finding_outcome(&self, subject: &str) -> Res<Option<FindingOutcome>> {
+        let cached = self.outcomes.borrow().get(subject).cloned();
+        if let Some(outcome) = cached {
+            return Ok(Some(outcome));
+        }
+        let bundles = self.bundles.get_or_init(|| self.repo.findings.iter().map(|b| (b.finding.id(), b)).collect());
+        let Some(bundle) = bundles.get(subject).copied() else {
+            return Ok(None);
+        };
+        let outcome = derive_finding(bundle, self.dctx()?)?;
+        self.outcomes.borrow_mut().insert(subject.to_owned(), outcome.clone());
+        Ok(Some(outcome))
+    }
+
+    /// The cause of a reversal of `event` on `subject`. `outcome` may be passed by settlement, which already derived
+    /// all findings; other callers derive it from the content when the finding is present.
+    pub fn reason(&self, event: &str, subject: &str, person: i64, outcome: Option<&FindingOutcome>) -> Res<String> {
+        if let Some(outcome) = outcome {
+            return Ok(finding_reversal_reason(event, outcome));
+        }
+        if subject.starts_with("FND-") {
+            if let Some(outcome) = self.finding_outcome(subject)? {
+                return Ok(finding_reversal_reason(event, &outcome));
+            }
+            return Ok(format!("Finding {subject} is no longer on main (was paying {event})"));
+        }
+        self.non_finding_reason(event, subject, person)
+    }
+
+    fn non_finding_reason(&self, event: &str, subject: &str, person: i64) -> Res<String> {
+        match event {
+            "graph-accepted" | "null-result-accepted" | "failed-refutation-accepted" | "proof-accepted" | "vectors-accepted" | "adapter-accepted"
+            | "explainer-approved" | "web-digest-accepted" | "web-topic-accepted" | OBJECT_REVIEW_MATCHED_EVENT | OBJECT_REVIEW_MISMATCHED_EVENT | OBJECT_REJECTED_EVENT => {
+                self.object_reason(event, subject)
+            }
+            BUG_REPORT_ACCEPTED_EVENT | SECURITY_REPORT_ACCEPTED_EVENT => Ok(self.bug_credit_reason(event, subject, person)),
+            BREADTH_BONUS_EVENT => Ok(self.breadth_reason(subject)),
+            _ if subject.starts_with("MIS-") => self.misalignment_reason(subject),
+            _ => Ok(format!("{event} no longer pays {subject}")),
+        }
+    }
+
+    fn object_reason(&self, event: &str, subject: &str) -> Res<String> {
+        let Some(record) = self.repo.nodes.iter().chain(&self.repo.graveyard).rfind(|r| r.id() == subject) else {
+            return Ok(format!("Record {subject} is no longer on main (was paying {event})"));
+        };
+        let dctx = self.dctx()?;
+        let amnesty = dctx.policy.at(&["strata", "synthesis", "graveyard_upgrade_guardrail_amnesty"]) != Some(&Value::Bool(false));
+        if amnesty && is_amnesty_promoted_graveyard(record) {
+            let to = record.str("promoted_to_finding").unwrap_or("a finding");
+            return Ok(format!("Graveyard record {subject} was promoted to {to} (guardrail amnesty), so {event} no longer stands"));
+        }
+        let superseded = self.sup()?.get(subject).map_or(&[][..], Vec::as_slice);
+        if !superseded.is_empty() {
+            return Ok(format!("Record {subject} was superseded by {} and is deprecated, so {event} no longer stands", superseded.join(", ")));
+        }
+        if js::truthy(record.get("deprecated")) {
+            return Ok(format!("Record {subject} was deprecated, so {event} no longer stands"));
+        }
+        let reviews: Vec<Arc<RecordFile>> = self.repo.reviews.iter().filter(|r| r.str("subject") == Some(subject)).cloned().collect();
+        let decisions: Vec<Arc<RecordFile>> = self.repo.decisions.iter().filter(|r| r.str("subject") == Some(subject)).cloned().collect();
+        let round = if reviews.is_empty() { 1 } else { latest_round(&reviews) };
+        if event == "proof-accepted" && subject.starts_with("PRF-") {
+            return self.proof_reason(subject, record, &reviews, &decisions, dctx, round);
+        }
+        let assessment = derive_node_assessment(record, &reviews, dctx, superseded, &decisions)?;
+        if assessment.status == "accepted" {
+            let version = dctx.policy.at(&["points", "version"]).and_then(Value::as_str).unwrap_or("");
+            return Ok(format!("Record {subject} is still accepted, but policy points {version} no longer pays {event}"));
+        }
+        let details = match assessment.basis {
+            "maintainer" => match node_decision_outcome(subject, &decisions) {
+                Some(d) => format!("maintainer decision {} ({}) decided {}", d.id, if d.kind.is_empty() { "decision" } else { &d.kind }, d.status),
+                None => format!("a maintainer decision changed the status to {}", assessment.status),
+            },
+            "reviews" => {
+                let classified = classify_reviews(subject, &raw_authors(record), &reviews, round, dctx)?;
+                let ids: Vec<&str> = classified.iter().filter(|r| r.counted && backs_status(assessment.status, r)).map(|r| r.id.as_str()).collect();
+                match review_phrase(&ids) {
+                    Some(reviews) => format!("review round {round}; {reviews}"),
+                    None => format!("review round {round}"),
+                }
+            }
+            "designation" => self.designation_detail(dctx, subject)?,
+            _ => {
+                let classified = classify_reviews(subject, &raw_authors(record), &reviews, round, dctx)?;
+                let ids: Vec<&str> = classified.iter().filter(|r| r.counted).map(|r| r.id.as_str()).collect();
+                match review_phrase(&ids) {
+                    Some(reviews) => format!("review round {round}; {reviews}"),
+                    None => format!("review round {round}"),
+                }
+            }
+        };
+        Ok(format!("Record {subject} changed to status {} ({details}), so {event} no longer stands", assessment.status))
+    }
+
+    fn designation_detail(&self, dctx: &DeriveContext, subject: &str) -> Res<String> {
+        let Some(des) = self.designation(dctx, subject)? else {
+            return Ok("no automatic designation on record".into());
+        };
+        let severity = des.severity.as_deref().filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
+        let state = if des.confirmed { ", confirmed" } else if des.effect == "provisional" { ", provisional" } else { "" };
+        Ok(format!("automatic designation {}{severity} ({}{state})", des.verdict, des.effect))
+    }
+
+    fn proof_reason(
+        &self, subject: &str, record: &RecordFile, reviews: &[Arc<RecordFile>], decisions: &[Arc<RecordFile>], dctx: &DeriveContext, round: i64,
+    ) -> Res<String> {
+        if let Some(d) = node_decision_outcome(subject, decisions).filter(|d| d.status != "accepted") {
+            let kind = if d.kind.is_empty() { "decision" } else { &d.kind };
+            return Ok(format!("Proof {subject} is no longer accepted: maintainer decision {} ({kind}) decided {}", d.id, d.status));
+        }
+        match self.designation(dctx, subject)? {
+            Some(des) if des.prover_verified => {
+                let key = dctx.policy.at(&["quorum", "deliverables", "statement_check_quorum"]).and_then(Value::as_str).filter(|k| !k.is_empty()).unwrap_or("medium");
+                let need = dctx.policy.number(&["quorum", "quorum", key], 2.0);
+                let classified = classify_reviews(subject, &raw_authors(record), reviews, round, dctx)?;
+                let ids: Vec<&str> = classified.iter().filter(|r| r.counted && matches!(r.verdict.as_str(), "valid" | "valid-narrower")).map(|r| r.id.as_str()).collect();
+                if (ids.len() as f64) < need {
+                    let found = match review_phrase(&ids) {
+                        Some(reviews) => format!("; {reviews}"),
+                        None => String::new(),
+                    };
+                    return Ok(format!(
+                        "Proof {subject} is no longer accepted: prover verification needs {need} counted supporting statement-check reviews in review round {round}, found {}{found}",
+                        ids.len()
+                    ));
+                }
+                let version = dctx.policy.at(&["points", "version"]).and_then(Value::as_str).unwrap_or("");
+                Ok(format!("Proof {subject} is still prover-verified in review round {round}, but policy points {version} no longer pays proof-accepted"))
+            }
+            Some(des) => Ok(format!("Proof {subject} is no longer accepted: automatic designation is {} and not prover-verified (review round {round})", des.verdict)),
+            None => Ok(format!("Proof {subject} is no longer accepted: no prover verification is recorded (review round {round})")),
+        }
+    }
+
+    fn bug_credit_reason(&self, event: &str, subject: &str, person: i64) -> String {
+        let entries: Vec<&Value> = self.repo.governance.bug_credits.iter().filter(|e| bug_credit_subject(e) == subject).collect();
+        let label = if event == SECURITY_REPORT_ACCEPTED_EVENT { "Security credit" } else { "Bug credit" };
+        if entries.is_empty() {
+            return format!("{label} for {subject} is no longer listed in governance/bug-credits.yaml (was paying {event})");
+        }
+        if let Some(entry) = entries.iter().copied().find(|e| js::integer(e.get("reporter")) == Some(person)) {
+            let kind = js::text_of(entry.get("kind"));
+            let severity = js::text_of(entry.get("severity"));
+            let granted = js::text_of(entry.get("granted_at"));
+            return format!("{label} for {subject} changed in governance/bug-credits.yaml (kind {kind}, severity {severity}, granted {granted})");
+        }
+        let entry = entries[0];
+        let reporter = js::text_of(entry.get("reporter"));
+        format!("{label} for {subject} in governance/bug-credits.yaml now names reporter {reporter} instead of {person}")
+    }
+
+    fn breadth_reason(&self, subject: &str) -> String {
+        let pp = points_policy(self.ctx);
+        if !js::truthy(pp.get("breadth_bonus")) {
+            let version = pp.get("version").and_then(Value::as_str).unwrap_or("");
+            return format!("Breadth bonus for {subject} is no longer enabled under policy points {version}");
+        }
+        format!("Breadth milestone {subject} is no longer reached by the accepted outputs on main")
+    }
+
+    fn misalignment_reason(&self, subject: &str) -> Res<String> {
+        let state = self.ctx.db.get::<String>("SELECT state FROM misalignments WHERE id = ?", [subject])?;
+        Ok(match state.as_deref() {
+            Some(state) if state != "promoted" => format!("Misalignment {subject} is no longer promoted (state {state})"),
+            Some(_) => format!("Promoted misalignment {subject} no longer has its graveyard authors on main"),
+            None => format!("Misalignment {subject} is no longer recorded on main"),
+        })
+    }
+}
+
+/// Post the difference between the desired and the posted ledger. Returns the entries posted. A take-back is a `reversal`
+/// when the outcome no longer stands and a `reconcile-adjust` when only an amount changed (a policy value or cap, links,
+/// authors, cap order); only `reversal` counts for tiers (ADR 4004 amendment of 2026-12-12).
+pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Res<i64> {
+    ctx.db.tx(|| {
+        let (mut desired, outcomes) = desired_for(ctx, repo, points_policy(ctx))?;
+        let rows = ctx.db.all::<LedgerRow>("SELECT seq, person, centipoints, event, subject, policy_version, reverses, agent FROM ledger ORDER BY seq", [])?;
+        let by_seq: HashMap<i64, &LedgerRow> = rows.iter().map(|r| (r.seq, r)).collect();
+        let mut posted = posted_drafts(&rows, &by_seq);
+        posted.retain(is_settled);
+        let pending: HashSet<String> = ctx.db.all::<String>("SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched')", [])?.into_iter().collect();
+        desired.retain(|d| !pending.contains(&d.subject));
+        posted.retain(|d| !pending.contains(&d.subject));
+        // Both are made on first use: most settlements post nothing.
+        let standing = OnceCell::new();
+        let stands = |d: &LedgerDraft| {
+            if standing.get().is_none() {
+                let _ = standing.set(standing_keys(ctx, repo)?);
+            }
+            Ok(standing.get().unwrap().contains(&ledger_key(d)))
+        };
+        let version = points_policy(ctx).get("version").and_then(Value::as_str).unwrap_or("");
+        let delta = reconcile_ledger(&posted, &desired, version, Some(&stands))?;
+        if delta.is_empty() {
+            return Ok(0);
+        }
+        let agents = OnceCell::new();
+        let causes = OnceCell::new();
+        let outcome_index: OnceCell<HashMap<&str, &FindingOutcome>> = OnceCell::new();
+        let mut unreversed = ReversalIndex::build(&rows);
+        let credits = original_credits(&delta, &rows);
+        for d in &delta {
+            let take_back = is_reversal_event(&d.event);
+            // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
+            let reverses = if take_back { unreversed.take(d) } else { None };
+            // A take-back carries the agent of the row it takes back; a row from before agents were recorded has none, so
+            // the record on main is asked instead, under the event that was reversed. A reversed web-digest-accepted row
+            // with no agent stays null: a changed refresh must not debit the refresher's agent. A new credit after earlier
+            // rows for the same key reuses the first row's agent, including a null one, so a refresh cannot relabel the
+            // author's work (issue 47281).
+            let reversed = reverses.and_then(|seq| by_seq.get(&seq));
+            let event = match reversed {
+                Some(r) => &r.event,
+                None if take_back => reversed_event(d).unwrap_or(&d.event),
+                None => &d.event,
+            };
+            let reversed_agent = reversed.and_then(|r| Some(parse_json(r.agent.as_deref())).filter(Value::is_object));
+            let agent = if take_back {
+                match reversed_agent {
+                    Some(agent) => agent,
+                    None if reversed.is_some_and(|r| r.event == "web-digest-accepted") => Value::Null,
+                    None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
+                }
+            } else {
+                match credits.get(&(d.person, d.event.as_str(), d.subject.as_str())).copied().flatten() {
+                    Some(row) => Some(parse_json(row.agent.as_deref())).filter(Value::is_object).unwrap_or_default(),
+                    None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
+                }
+            };
+            let reversal_reason = if d.event == REVERSAL_EVENT {
+                let by_id = outcome_index.get_or_init(|| outcomes.iter().map(|o| (o.id.as_str(), o)).collect());
+                let outcome = by_id.get(d.subject.as_str()).copied();
+                let helper = causes.get_or_init(|| ReversalCauseHelper::new(ctx, repo));
+                Some(helper.reason(event, &d.subject, d.person, outcome)?)
+            } else {
+                None
+            };
+            let entry = LedgerInput {
+                person: d.person, centipoints: d.centipoints, event: d.event.clone(), subject: d.subject.clone(), agent, reversal_reason,
+            };
+            post_ledger(ctx, &entry, "system:settle", request_id, reverses)?;
+        }
+        Ok(delta.len() as i64)
+    })
+}
+
+/// ADR 0033: when a finding written under a follow-up's auto task (synthetic lead-research, subject `LEAD-auto-…`) is
+/// accepted, the asker(s) who are not among its authors share `follow_up_credit`. Event `follow-up-credit` is not an
+/// accepted output for tiers. Reconciled like any finding entry, so a later reversal of the outcome reverses it too.
+/// ADR 0039: the same for a question put to the swarm (subject `<ASK>#question`).
+///
+/// The finding's `task` front matter is author-written, so it alone does not establish where the finding came from.
+/// Credit is paid only when the finding's `lease` names a lease issued for that same task and held by one of the
+/// finding's authors; otherwise any accepted finding could name an unrelated follow-up or question task and pay its asker.
+pub fn follow_up_credit(ctx: &Ctx, bundles: &[FindingBundle], outcomes: &[FindingOutcome], pp: &PointsPolicy) -> Res<Vec<LedgerDraft>> {
+    let credit = pp.get("follow_up_credit").and_then(Value::as_f64).unwrap_or(0.0);
+    let mut out = vec![];
+    if credit <= 0.0 {
+        return Ok(out);
+    }
+    let version = pp.get("version").and_then(Value::as_str).unwrap_or("");
+    let by_id: HashMap<&str, &RecordFile> = bundles.iter().map(|b| (b.finding.id(), &*b.finding)).collect();
+    for f in outcomes.iter().filter(|o| o.state == "accepted").filter_map(|o| by_id.get(o.id.as_str())) {
+        let (Some(task), Some(lease)) = (f.str("task"), f.str("lease")) else { continue };
+        let authors = f.authors();
+        let holder = ctx.db.get::<i64>("SELECT holder FROM leases WHERE id = ? AND task = ?", [lease, task])?;
+        if holder.is_none_or(|h| !authors.contains(&h)) {
+            continue;
+        }
+        // ADR 0039: a question put to the swarm (`<ASK>#question`) pays its asker the same way. Implementer focus does not.
+        let t = ctx.db.get::<(Option<String>, String)>("SELECT subject, subject_authors FROM tasks WHERE id = ? AND synthetic = 1 AND kind = 'lead-research'", [task])?;
+        let Some((Some(subject), askers)) = t else { continue };
+        if !subject.starts_with(FOLLOW_UP_SUBJECT_PREFIX) && !subject.ends_with(QUESTION_SUFFIX) {
+            continue;
+        }
+        // `JSON.parse(t.subject_authors || "[]")`, which throws: a credit must not be dropped because its row is damaged.
+        let askers = if askers.is_empty() { json!([]) } else { js::parse(&askers).filter(Value::is_array).ok_or_else(|| Error::Internal(format!("task {task}: subject_authors is no JSON list")))? };
+        let mut askers = numbers(Some(&askers));
+        askers.retain(|a| !authors.contains(a));
+        for (person, centipoints) in askers.iter().zip(split_half_even(credit, &vec![1.0; askers.len()])).filter(|p| p.1 > 0.0) {
+            out.push(LedgerDraft { person: *person, centipoints, event: "follow-up-credit".into(), subject: f.id().into(), policy_version: version.into(), note: Some(subject.clone()) });
+        }
+    }
+    Ok(out)
+}
